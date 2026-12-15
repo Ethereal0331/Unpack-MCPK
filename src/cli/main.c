@@ -319,6 +319,10 @@ static int cmd_info(const char *path)
     return 0;
 }
 
+/* No point handing pycdc more workers than a machine can have cores; the cap
+ * also keeps the job count a sane size for its own scheduler. */
+#define MAX_JOBS 256
+
 static int run_pycdc(const char *pyc_root, const char *out_root)
 {
     const char *pycdc = pycdc_binary();
@@ -329,7 +333,11 @@ static int run_pycdc(const char *pyc_root, const char *out_root)
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1)
         ncpu = 1;
-    char jobs[16];
+    if (ncpu > MAX_JOBS)
+        ncpu = MAX_JOBS;
+    /* long is up to 20 characters on LP64; size the buffer for the clamped
+     * value so the compiler can prove the write fits. */
+    char jobs[12];
     snprintf(jobs, sizeof jobs, "%ld", ncpu);
 
     pid_t pid = fork();

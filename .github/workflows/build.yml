@@ -1,0 +1,111 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Keep VERSION in one place: the Makefile owns it.
+  VERSION: 1.1.0
+
+jobs:
+  android:
+    name: Android (bionic, aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev
+
+      - name: Fetch the Android NDK
+        run: |
+          # API 24 is the oldest level with a usable static bionic runtime.
+          NDK_VERSION=r29
+          wget -q "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q "android-ndk-${NDK_VERSION}-linux.zip"
+          echo "NDK_DIR=$PWD/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: make NDK="$NDK_DIR" VERSION="$VERSION"
+
+      - name: Verify ABI and CLI
+        # The runner is x86_64, so the AArch64 binary cannot be executed here;
+        # check falls back to the static ABI assertions in that case.
+        run: make NDK="$NDK_DIR" check
+
+      - name: Summarise the binary
+        run: |
+          {
+            echo "size: $(stat -c %s mcp) bytes"
+            echo "sha256: $(sha256sum mcp | cut -d' ' -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Name the artifact
+        run: cp mcp "mcp-${VERSION}-android-arm64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-android-arm64
+          path: mcp-*-android-arm64
+          if-no-files-found: error
+
+  compile-check:
+    name: Compile check (native)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev
+
+      - name: Build
+        # Proves the C sources stay portable and warning-free on another libc.
+        # The binary is not shippable: the embedded pycdc is an Android
+        # executable and will not run here, so unpacking cannot be exercised.
+        # Warnings are promoted to errors so CI catches what a default build
+        # would only print.
+        run: make VERSION="$VERSION" CFLAGS="-O2 -Werror"
+
+      - name: Check the CLI
+        run: |
+          ./mcp --version
+          ./mcp --help > /dev/null
+
+  release:
+    name: Attach binaries to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-android-arm64
+
+      - name: Generate checksums
+        run: sha256sum mcp-*-android-arm64 > SHA256SUMS.txt
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The tag may exist without a release yet; create it on the fly.
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+                 --title "mcp ${GITHUB_REF_NAME#v}" --verify-tag
+          gh release upload "$GITHUB_REF_NAME" \
+            mcp-*-android-arm64 SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber
